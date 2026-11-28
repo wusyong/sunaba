@@ -8,10 +8,18 @@ description = "A process's sandbox: on Linux, Landlock and seccomp-bpf, and on m
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wusyong/sunaba"
 readme = "README.md"
+
+[package.metadata.docs.rs]
+# Each operating system's module is behind its own `cfg`: document all three.
+default-target = "x86_64-unknown-linux-gnu"
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
 
 # No doc examples: skip rustdoc's pass in `cargo test`.
 [lib]
