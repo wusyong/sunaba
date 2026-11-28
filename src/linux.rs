@@ -99,8 +99,9 @@ impl Policy {
     /// started in [`Namespaces::keeping_chroot`]), its root becomes a
     /// directory that no longer exists (Chromium's
     /// `ChrootToSafeEmptyDir`): no path leads anywhere, not even to say
-    /// whether a file is there (`ESRCH`, for any path), and `/proc` is out
-    /// of reach. Where it may not, the process goes without, as before.
+    /// whether a file is there (the same error for any path: `ESRCH`, or
+    /// `ENOENT` by the kernel's version), and `/proc` is out of reach.
+    /// Where it may not, the process goes without, as before.
     /// A policy that chroots reads no path: [`enter`] refuses one that
     /// does.
     pub fn chroot(&mut self) -> &mut Self {

@@ -513,12 +513,21 @@ fn probe_may_chroot(policy: &[&str], attempt: &[&str]) -> Option<Outcome> {
     })
 }
 
+/// What looking a path up under a chroot to nothing fails with: the root
+/// is the directory of a thread that has ended, which the kernel says
+/// is no process (`ESRCH`) or has nothing in it (`ENOENT`), by its
+/// version.
+fn is_no_path(outcome: &Option<Outcome>) -> bool {
+    matches!(outcome, Some(Outcome::Errno(libc::ESRCH | libc::ENOENT)))
+}
+
 #[test]
 fn a_chroot_leaves_no_path_not_even_to_say_what_is_there() {
-    let Some(outcome) = probe_may_chroot(&["--chroot"], &["stat", "/etc"]) else {
+    let outcome = probe_may_chroot(&["--chroot"], &["stat", "/etc"]);
+    if outcome.is_none() {
         return;
-    };
-    assert_eq!(outcome, Outcome::Errno(libc::ESRCH));
+    }
+    assert!(is_no_path(&outcome), "{outcome:?}");
     // The root is there, a directory that no longer is: nothing in it.
     assert_eq!(
         probe_may_chroot(&["--chroot"], &["stat", "/"]),
@@ -530,17 +539,12 @@ fn a_chroot_leaves_no_path_not_even_to_say_what_is_there() {
         &["read", "/etc/hostname"],
         &["stat", "/home"],
     ] {
-        assert_eq!(
-            probe_may_chroot(&["--chroot"], attempt),
-            Some(Outcome::Errno(libc::ESRCH)),
-            "{attempt:?}"
-        );
+        let outcome = probe_may_chroot(&["--chroot"], attempt);
+        assert!(is_no_path(&outcome), "{attempt:?}: {outcome:?}");
     }
     // On a thread made later, too.
-    assert_eq!(
-        probe_may_chroot(&["--chroot"], &["thread", "stat", "/etc"]),
-        Some(Outcome::Errno(libc::ESRCH))
-    );
+    let outcome = probe_may_chroot(&["--chroot"], &["thread", "stat", "/etc"]);
+    assert!(is_no_path(&outcome), "{outcome:?}");
 }
 
 #[test]

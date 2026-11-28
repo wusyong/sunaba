@@ -31,20 +31,24 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SetEntriesInAclW,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateRestrictedToken, CreateWellKnownSid,
     DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, FreeSid, GetAce, GetSidIdentifierAuthority,
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID, RevertToSelf,
-    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_APPCONTAINER_INFORMATION, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
-    TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
-    TOKEN_USER, TokenAppContainerSid, TokenDefaultDacl, TokenGroups, TokenImpersonation,
-    TokenIntegrityLevel, TokenIsAppContainer, TokenRestrictedSids, TokenUser, WinNullSid,
-    WinUntrustedLabelSid,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, NO_INHERITANCE, PSID,
+    RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SecurityImpersonation,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_APPCONTAINER_INFORMATION,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid, TokenDefaultDacl,
+    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenIsAppContainer, TokenRestrictedSids,
+    TokenUser, WinNullSid, WinUntrustedLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
@@ -797,6 +801,8 @@ impl Tokens {
         let same_access = restricted(&base, 0, &[], &sids.list)?;
         let primary = app_container_token(&lockdown, name)?;
         let initial = app_container_token(&same_access, name)?;
+        lockdown_default_dacl(&primary)?;
+        lockdown_default_dacl(&initial)?;
         let mut impersonating = null_mut();
         // SAFETY: `initial` is open with the right to be duplicated; no
         // attributes; `impersonating` is written.
@@ -960,6 +966,86 @@ fn app_container_token(base: &OwnedHandle, name: &str) -> Result<OwnedHandle, Er
     // SAFETY: allocated by the call that derived it, freed once.
     unsafe { FreeSid(sid) };
     result
+}
+
+/// Makes `token`'s default DACL, which what the process makes (an event,
+/// a section, a named object) is given when it says no other, grant
+/// nothing to the logon session and everything to the user (Chromium's
+/// `RestrictedToken::SetLockdownDefaultDacl`). The rest is the system's:
+/// for an app container's token, the administrators, the system and the
+/// container itself. What the system gives depends on who starts the
+/// process: an ordinary user's has the user and no logon session, an
+/// elevated administrator's the logon session and not the user, so that
+/// every process of the session could open what the sandboxed one makes.
+/// The same user's ordinary processes still may (its starter, to look at
+/// it); another process under a policy may not (its user only denies, and
+/// the null SID it is restricted to is granted nothing).
+fn lockdown_default_dacl(token: &OwnedHandle) -> Result<(), Error> {
+    let what = "GetTokenInformation";
+    let user = information(token, TokenUser).map_err(|source| Error { what, source })?;
+    let groups = information(token, TokenGroups).map_err(|source| Error { what, source })?;
+    let dacl = information(token, TokenDefaultDacl).map_err(|source| Error { what, source })?;
+    let trustee = |sid: PSID| TRUSTEE_W {
+        pMultipleTrustee: null_mut(),
+        MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: TRUSTEE_IS_UNKNOWN,
+        ptstrName: sid.cast(),
+    };
+    // Every entry the logon session's SID has is taken out, then the user
+    // is given everything (merged with what it had).
+    let mut entries: Vec<EXPLICIT_ACCESS_W> = groups_in(&groups)
+        .map_err(|source| Error { what, source })?
+        .iter()
+        .filter(|group| group.Attributes & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID)
+        .map(|group| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: 0,
+            grfAccessMode: REVOKE_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: trustee(group.Sid),
+        })
+        .collect();
+    // SAFETY: the buffer holds the structure the class returns, aligned;
+    // its SID points inside the buffer.
+    let user_sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    entries.push(EXPLICIT_ACCESS_W {
+        grfAccessPermissions: GENERIC_ALL,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: trustee(user_sid),
+    });
+    // SAFETY: as above; the ACL (null for none) is inside the buffer.
+    let old = unsafe { (*dacl.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
+    let count = size32("SetEntriesInAclW", entries.len())?;
+    let default_len = size32("the default DACL", size_of::<TOKEN_DEFAULT_DACL>())?;
+    let mut new: *mut ACL = null_mut();
+    // SAFETY: the entries are as many as said, and each trustee's SID
+    // points into `user` or `groups`, alive for the call; `old` is valid
+    // or null, inside `dacl`; `new` is written with an ACL the call
+    // allocates, freed below.
+    let made = unsafe { SetEntriesInAclW(count, entries.as_ptr(), old, &raw mut new) };
+    if made != ERROR_SUCCESS {
+        return Err(Error {
+            what: "SetEntriesInAclW",
+            source: io::Error::from_raw_os_error(made.cast_signed()),
+        });
+    }
+    let default = TOKEN_DEFAULT_DACL { DefaultDacl: new };
+    // SAFETY: `token` is open (without the right to set this the call
+    // fails); `default` is the structure the class reads, its length, and
+    // the ACL it points to is alive.
+    let set = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            (&raw const default).cast(),
+            default_len,
+        )
+    };
+    // SAFETY: allocated by `SetEntriesInAclW` for this, freed once; the
+    // token keeps a copy of its own.
+    unsafe { LocalFree(new.cast()) };
+    check("SetTokenInformation", set != 0)
 }
 
 /// Lets a process made suspended under a policy run: its first thread
