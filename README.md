@@ -12,6 +12,18 @@ The crate is the mechanism alone and knows no program's policy (Chromium's split
 
 Why it holds, what it doesn't promise, and what to review when changing it: [`docs/soundness.md`](docs/soundness.md).
 
+## Using it
+
+The crate is on [crates.io](https://crates.io/crates/sunaba):
+
+```sh
+cargo add sunaba
+```
+
+or `sunaba = "0.1"` under `[dependencies]`. It needs Rust 1.99 or later (`rust-version`). Each module is there only on its own operating system, so a program for more than one names it under the same `cfg` (`#[cfg(target_os = "linux")]`); on any other system the crate is empty. The API docs of all three are on [docs.rs](https://docs.rs/sunaba) (its platform menu switches between them). On Windows the `delay-load-hook` feature, on by default, defines the delay-load helper's failure hook ([Lowering](#lowering)).
+
+Versions follow Cargo's rules for `0.x`: the third number for a change that keeps the API, the second for one that doesn't.
+
 ## Linux
 
 ```rust

@@ -2,13 +2,32 @@
 
 ## sunaba and machopo
 
-sunaba was written as a crate of [machopo](https://github.com/wusyong/machopo), the browser whose renderer it sandboxes, and moved out to stand on its own; the reasons for most of its lines are in machopo's history (`git log -- crates/sunaba` there, up to the commit this repository's first one names). machopo depends on it by path, on a checkout next to its own (`../third_party/sunaba`), at the commit its `third_party.toml` pins: one on `main` that CI has passed.
+sunaba was written as a crate of [machopo](https://github.com/wusyong/machopo), the browser whose renderer it sandboxes, and moved out to stand on its own; the reasons for most of its lines are in machopo's history (`git log -- crates/sunaba` there, up to the commit this repository's first one names). machopo depends on its crates.io release, which machopo's `Cargo.lock` pins, and commits only released versions.
 
 The policies stay with the programs: machopo's renderer's is in its `shell` (`renderer_sandbox`), and so are the tests that start the real renderer under it. A change here goes:
 
 1. Change, test and check it here (below), on every operating system it touches.
-2. Push it to `main` and wait for CI to pass on all three.
-3. In machopo, in the same change as whatever uses it, move `third_party.toml`'s `rev` to that commit, and run machopo's tests of what uses it (`renderer_sandbox_*`, `ipc`). Push sunaba before machopo: machopo's checkouts fetch the pinned commit.
+2. To try it in machopo before it is released, patch machopo's dependency to this checkout, kept next to machopo's (`<some directory>/third_party/sunaba`), in a `.cargo/config.toml` in `<some directory>/` (machopo's own is committed; a path there is from `<some directory>/`):
+
+   ```toml
+   [patch.crates-io]
+   sunaba = { path = "third_party/sunaba" }
+   ```
+
+   and run machopo's tests of what uses it (`renderer_sandbox_*`, `ipc`). It patches every checkout of machopo in that directory, and changes machopo's `Cargo.lock` while it is there: don't commit that.
+3. Push it to `main` and wait for CI to pass on all three.
+4. Release it ([Releasing](#releasing)). In machopo, take the patch out, run `cargo update -p sunaba` (for a new second number, raise the workspace's `sunaba = "0.x"` first), and commit the lock in the same change as whatever uses the release.
+
+## Releasing
+
+A release is a commit on `main` that CI has passed, published by a person with their own crates.io token (`cargo login`):
+
+1. Raise `version` in `Cargo.toml`: the third number for a change that keeps the API (0.1.0 to 0.1.1), the second for one that doesn't (0.1 to 0.2). `Cargo.lock` follows on the next build.
+2. `cargo publish --dry-run`: it packages the crate and builds the package on its own, on the operating system it runs on (CI builds the other two from the repository, not from the package).
+3. Push, wait for CI, then `cargo publish`; tag the commit `v<version>` and push the tag.
+4. docs.rs builds the docs for the three targets in `[package.metadata.docs.rs]`: see that each module's page is there.
+
+A release can't be taken back, only yanked (`cargo yank`). crates.io shows the README in the package, so a change to it shows there with the next release.
 
 ## Rules
 
