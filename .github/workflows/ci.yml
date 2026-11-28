@@ -1,0 +1,60 @@
+# Every push and pull request, and once a day (a new runner image or a new
+# version of a dependency can break what no commit changed): each operating
+# system's tests and lints, which are of its own module, and the repo's
+# checks.
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # 02:30 UTC every day.
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+# A newer push to the same branch makes the older run moot.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # The toolchain rust-toolchain.toml pins, with its components.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Ubuntu's AppArmor keeps a process without privileges from using a
+      # user namespace it makes; the chroot tests need one, and pass
+      # without trying where there is none.
+      - if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Every test binary, even after one fails.
+      - run: cargo test --no-fail-fast
+      - run: cargo clippy --all-targets -- -D warnings
+      # The feature is the delay-load hook, Windows's alone.
+      - if: runner.os == 'Windows'
+        run: cargo test --no-default-features --no-fail-fast
+      - if: runner.os == 'Windows'
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: python3 scripts/sanity.py unsafe
+      - run: python3 scripts/sanity.py tests
+      - run: python3 scripts/sanity.py numerics
