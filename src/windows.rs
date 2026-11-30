@@ -17,7 +17,7 @@ pub mod probe;
 pub use handles::{Handle, handles};
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::{CStr, OsStr, OsString, c_void};
 use std::fmt;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
@@ -31,8 +31,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_ALL, GENERIC_READ, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, FreeLibrary, GENERIC_ALL, GENERIC_READ, HANDLE,
+    HMODULE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SetEntriesInAclW,
@@ -43,12 +43,12 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateRestrictedToken, CreateWellKnownSid,
     DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, FreeSid, GetAce, GetSidIdentifierAuthority,
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, NO_INHERITANCE, PSID,
-    RevertToSelf, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SecurityImpersonation,
-    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_APPCONTAINER_INFORMATION,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenAppContainerSid, TokenDefaultDacl,
-    TokenGroups, TokenImpersonation, TokenIntegrityLevel, TokenIsAppContainer, TokenRestrictedSids,
-    TokenUser, WinNullSid, WinUntrustedLabelSid,
+    RevertToSelf, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
+    TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TokenAppContainerSid, TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenIntegrityLevel,
+    TokenIsAppContainer, TokenRestrictedSids, TokenUser, WinNullSid, WinUntrustedLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
@@ -61,10 +61,11 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseWindowStation, CreateDesktopW, CreateWindowStationW, DESKTOP_CREATEWINDOW,
-    DESKTOP_READOBJECTS, GetProcessWindowStation, GetUserObjectInformationW, HWINSTA,
-    SetProcessWindowStation, UOI_NAME,
+    DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, HDESK, HWINSTA, UOI_NAME,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GlobalMemoryStatusEx, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, MEMORYSTATUSEX,
@@ -1305,6 +1306,122 @@ fn alternate_desktop() -> Result<Vec<u16>, Error> {
     Ok(name)
 }
 
+/// The six `user32.dll` functions used to make the alternate window station
+/// and desktop: loaded at run time in the starter alone, from System32, so
+/// that linking this crate doesn't put `user32.dll` in a program's imports.
+/// A program that links the crate and starts itself under a policy (with
+/// win32k's calls turned off) then never maps `user32.dll` in the started
+/// process without needing `/DELAYLOAD:user32.dll`.
+struct User32 {
+    get_process_window_station: unsafe extern "system" fn() -> HWINSTA,
+    create_window_station:
+        unsafe extern "system" fn(*const u16, u32, u32, *const SECURITY_ATTRIBUTES) -> HWINSTA,
+    close_window_station: unsafe extern "system" fn(HWINSTA) -> i32,
+    set_process_window_station: unsafe extern "system" fn(HWINSTA) -> i32,
+    create_desktop: unsafe extern "system" fn(
+        *const u16,
+        *const u16,
+        *const c_void,
+        u32,
+        u32,
+        *const SECURITY_ATTRIBUTES,
+    ) -> HDESK,
+    get_user_object_information:
+        unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32,
+}
+
+impl User32 {
+    /// Loads `user32.dll` from System32 and resolves the six functions.
+    /// Once loaded, the module stays loaded for the process's life, as its
+    /// alternate window station and desktop handles do; if a lookup fails,
+    /// the module handle is released before returning.
+    fn load() -> Result<Self, Error> {
+        let name = wide(OsStr::new("user32.dll"))?;
+        // SAFETY: `name` is NUL-terminated and alive for the call;
+        // `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search to System32.
+        let module =
+            unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        check("LoadLibraryExW", !module.is_null())?;
+        // SAFETY: `module` is a loaded handle to `user32.dll` and stays
+        // loaded whenever `Ok` is returned (freed below on `Err`).
+        let loaded = unsafe { Self::resolve(module) };
+        if loaded.is_err() {
+            // SAFETY: `module` was loaded above and isn't used after this.
+            unsafe { FreeLibrary(module) };
+        }
+        loaded
+    }
+
+    /// Resolves the six functions from `module`.
+    ///
+    /// # Safety
+    ///
+    /// `module` must be a loaded `user32.dll` module handle that stays
+    /// loaded for the lifetime of the returned `User32`.
+    unsafe fn resolve(module: HMODULE) -> Result<Self, Error> {
+        let lookup =
+            |symbol: &'static CStr| -> Result<unsafe extern "system" fn() -> isize, Error> {
+                // SAFETY: `module` is a loaded module handle (caller's contract)
+                // and `symbol` is a NUL-terminated static C string.
+                let found = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };
+                found.ok_or_else(|| Error {
+                    what: symbol.to_str().unwrap_or("GetProcAddress"),
+                    source: io::Error::last_os_error(),
+                })
+            };
+        let get_process_window_station = lookup(c"GetProcessWindowStation")?;
+        let create_window_station = lookup(c"CreateWindowStationW")?;
+        let close_window_station = lookup(c"CloseWindowStation")?;
+        let set_process_window_station = lookup(c"SetProcessWindowStation")?;
+        let create_desktop = lookup(c"CreateDesktopW")?;
+        let get_user_object_information = lookup(c"GetUserObjectInformationW")?;
+        // SAFETY: each symbol is exported by `user32.dll` with the exact
+        // `extern "system"` signature of its field (matching `windows-sys`'s
+        // `Win32::System::StationsAndDesktops`), and `module` stays loaded
+        // for the lifetime of the returned `User32`.
+        Ok(unsafe {
+            Self {
+                get_process_window_station: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn() -> HWINSTA,
+                >(get_process_window_station),
+                create_window_station: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(
+                        *const u16,
+                        u32,
+                        u32,
+                        *const SECURITY_ATTRIBUTES,
+                    ) -> HWINSTA,
+                >(create_window_station),
+                close_window_station: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(HWINSTA) -> i32,
+                >(close_window_station),
+                set_process_window_station: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(HWINSTA) -> i32,
+                >(set_process_window_station),
+                create_desktop: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(
+                        *const u16,
+                        *const u16,
+                        *const c_void,
+                        u32,
+                        u32,
+                        *const SECURITY_ATTRIBUTES,
+                    ) -> HDESK,
+                >(create_desktop),
+                get_user_object_information: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32,
+                >(get_user_object_information),
+            }
+        })
+    }
+}
+
 /// A window station with no name, and a desktop on it named after this
 /// process. Neither is given a security descriptor: their DACLs are this
 /// process's token's default DACL (its user, the administrators and the
@@ -1313,17 +1430,19 @@ fn alternate_desktop() -> Result<Vec<u16>, Error> {
 /// with no name is the logon session's one (`Service-0x0-<session>$`),
 /// whoever asks; the desktop's name is this process's alone.
 fn make_alternate_desktop() -> Result<Vec<u16>, Error> {
+    let user32 = User32::load()?;
     // SAFETY: takes nothing; the handle it returns isn't to be closed.
-    let current = unsafe { GetProcessWindowStation() };
+    let current = unsafe { (user32.get_process_window_station)() };
     check("GetProcessWindowStation", !current.is_null())?;
     // SAFETY: no name, no flags, no attributes (so not inherited).
-    let station =
-        unsafe { CreateWindowStationW(null(), 0, GENERIC_READ | WINSTA_CREATEDESKTOP, null()) };
+    let station = unsafe {
+        (user32.create_window_station)(null(), 0, GENERIC_READ | WINSTA_CREATEDESKTOP, null())
+    };
     check("CreateWindowStationW", !station.is_null())?;
-    let made = desktop_on(station, current);
+    let made = desktop_on(&user32, station, current);
     if made.is_err() {
         // SAFETY: the handle was made above and is closed once.
-        unsafe { CloseWindowStation(station) };
+        unsafe { (user32.close_window_station)(station) };
     }
     made
 }
@@ -1333,20 +1452,20 @@ fn make_alternate_desktop() -> Result<Vec<u16>, Error> {
 /// `station` for the call, then `current` again. A thread of this
 /// process's that is connected to its desktop already stays on it; one
 /// that first calls into win32k meanwhile would connect to `station`.
-fn desktop_on(station: HWINSTA, current: HWINSTA) -> Result<Vec<u16>, Error> {
+fn desktop_on(user32: &User32, station: HWINSTA, current: HWINSTA) -> Result<Vec<u16>, Error> {
     let desktop = OsString::from(format!("sunaba-{}", std::process::id()));
     let desktop_wide = wide(&desktop)?;
-    let mut name = object_name(station)?;
+    let mut name = object_name(user32, station)?;
     name.push("\\");
     name.push(&desktop);
     let name = wide(&name)?;
     // SAFETY: the handle is an open window station.
-    let switched = unsafe { SetProcessWindowStation(station) };
+    let switched = unsafe { (user32.set_process_window_station)(station) };
     check("SetProcessWindowStation", switched != 0)?;
     // SAFETY: the name is NUL-terminated and alive for the call; no
     // device, mode, flags or attributes.
     let made = unsafe {
-        CreateDesktopW(
+        (user32.create_desktop)(
             desktop_wide.as_ptr(),
             null(),
             null(),
@@ -1357,14 +1476,14 @@ fn desktop_on(station: HWINSTA, current: HWINSTA) -> Result<Vec<u16>, Error> {
     };
     let made = check("CreateDesktopW", !made.is_null());
     // SAFETY: the handle is this process's window station as it was.
-    let back = unsafe { SetProcessWindowStation(current) };
+    let back = unsafe { (user32.set_process_window_station)(current) };
     made?;
     check("SetProcessWindowStation", back != 0)?;
     Ok(name)
 }
 
 /// A window station's or desktop's name.
-fn object_name(object: HANDLE) -> Result<OsString, Error> {
+fn object_name(user32: &User32, object: HANDLE) -> Result<OsString, Error> {
     use std::os::windows::ffi::OsStringExt as _;
     // More than a window station's or desktop's name is.
     let mut buffer = [0_u16; 256];
@@ -1373,7 +1492,7 @@ fn object_name(object: HANDLE) -> Result<OsString, Error> {
     // SAFETY: `object` is open; the buffer is writable for the length
     // given, which the call writes at most of, and `needed` is written.
     let read = unsafe {
-        GetUserObjectInformationW(
+        (user32.get_user_object_information)(
             object,
             UOI_NAME,
             buffer.as_mut_ptr().cast(),
@@ -2216,10 +2335,11 @@ mod tests {
     #[test]
     fn making_the_desktop_leaves_this_process_on_its_own_window_station() {
         use std::os::windows::ffi::OsStringExt as _;
+        let user32 = User32::load().unwrap();
         let station = || {
             // SAFETY: takes nothing; the handle isn't to be closed.
-            let station = unsafe { GetProcessWindowStation() };
-            object_name(station).unwrap()
+            let station = unsafe { (user32.get_process_window_station)() };
+            object_name(&user32, station).unwrap()
         };
         let before = station();
         let made = alternate_desktop().unwrap();

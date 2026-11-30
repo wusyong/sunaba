@@ -199,7 +199,7 @@ From then on the process loads no DLL. A program linked to load some DLLs on fir
 
 `open(id)` and then `in_app_container`, `integrity`, `mitigation` and `running` say what a process is in, for the starter's tests of the real thing; `AccessToken::of` is its token's user, groups (which only deny), restricting SIDs, app container and default DACL. `environment(id)` is a process's environment as it is now, by its PEB (64-bit processes): what its starter gave it, less what the process removed since; `loader_threads(id)` is how many threads its loader was told to use; `shim_data(id)` is its `pShimData`; `desktop(id)` is the window station and desktop it was started on (`station\desktop`); `handles(id)` is the handles it has: each one's value, kind (`File`, `Event`…), name (a file's is its device's; not asked of a pipe) and how many handles its object has; `None` for one that has ended or can't be read. `physical_memory()` is how much the machine has, for a starter's limit. `alternate_desktop_name()` is the starter's own: the window station and desktop it starts processes under a policy on, once it has started one.
 
-The crate calls `user32.dll` in the starter, to make those. A program that links the crate and is itself started under a policy is to load `user32.dll` on first use (`/DELAYLOAD`), as `sunaba_probe` does (`build.rs`), or it doesn't start with win32k's calls turned off.
+The crate loads `user32.dll` at run time (from System32) in the starter alone, to make those: linking it doesn't put `user32.dll` in a program's imports, so a program started under a policy doesn't need `/DELAYLOAD:user32.dll` on the crate's account.
 
 ### Testing a policy
 
