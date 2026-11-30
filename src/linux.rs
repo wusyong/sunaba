@@ -393,7 +393,7 @@ fn may_chroot() -> bool {
 /// shares the process's root and working directory) chroots into its own
 /// `/proc/thread-self/fdinfo`, which has no directory in it, and ends,
 /// taking the directory with it. Then it is checked: `/proc` is out of
-/// reach.
+/// reach, and the thread's directory is gone.
 fn chroot_to_nothing() -> std::io::Result<()> {
     let chrooting = std::thread::Builder::new()
         .name("sunaba-chroot".into())
@@ -414,6 +414,14 @@ fn chroot_to_nothing() -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("the chroot's thread panicked"))??;
     if std::fs::symlink_metadata("/proc").is_ok() {
         return Err(std::io::Error::other("/proc is still there"));
+    }
+    // `join` returns when the kernel clears the thread's `clear_child_tid`
+    // (`mm_release`), slightly before `release_task` removes its
+    // `/proc/<tid>/fdinfo` entry. Wait for `/` to become unopenable so the
+    // root is gone before Landlock is installed and before `enter` returns.
+    let waited = std::time::Instant::now();
+    while std::fs::read_dir("/").is_ok() && waited.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::yield_now();
     }
     Ok(())
 }
