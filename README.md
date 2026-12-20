@@ -115,13 +115,13 @@ fn main() {
 
 ### The profile
 
-A profile is a program in the sandbox's own language (`sandbox(7)`'s, a Scheme: Apple's own profiles are in `/System/Library/Sandbox/Profiles`). It allows by kind of operation, not by system call: files by path (`file-read*`, `file-read-metadata`, `file-write*`), Mach services by name (`mach-lookup`), `sysctl`s by name, signals by target, sockets (`network*`), processes (`process-fork`, `process-exec`), shared memory (`ipc-posix-shm*`).
+A profile is a program in the sandbox's own language (`sandbox(7)`'s, a Scheme: Apple's own profiles are in `/System/Library/Sandbox/Profiles`). It allows by kind of operation, not by system call: files by path (`file-read*`, `file-read-metadata`, `file-write*`), Mach services by name (`mach-lookup`), IOKit user clients by class (`iokit-open`), `sysctl`s by name, signals by target, sockets (`network*`), processes (`process-fork`, `process-exec`), shared memory (`ipc-posix-shm*`).
 
 - **Start from `(deny default)`** and allow what the process needs.
 - **`(deny default)` leaves some operations allowed.** What the kernel says of another process of the same user is one (`process-info*`); Chromium's profiles also name `iokit-get-properties`, `nvram*` and `distributed-notification-post`. A profile denies these by name, before what it allows of them.
 - **`parameter(name, value)`** is what `(param "name")` reads in the profile: for what is only known as the process runs (a directory, a process's id). A value is a string to the profile whatever is in it, so it is never spliced into the profile's text.
 - **Paths are as the kernel resolves them**: `/etc/hosts` is `/private/etc/hosts` to a rule, and following the link `/etc` takes `file-read-metadata` of `/etc` itself.
-- **A refusal is an error, not the process's end**: `EPERM` from the call, and from launchd `BOOTSTRAP_NOT_PRIVILEGED` (1100) for a service's lookup. The kernel logs each: `log stream --predicate 'sender == "Sandbox"'` shows the process, the operation and what it was on, which is how a profile is written (run under `(deny default)`, read what was refused, decide of each).
+- **A refusal is an error, not the process's end**: `EPERM` from the call, from launchd `BOOTSTRAP_NOT_PRIVILEGED` (1100) for a service's lookup, and from IOKit `kIOReturnNotPermitted` (`0xe00002e2`) for a user client. The kernel logs each: `log stream --predicate 'sender == "Sandbox"'` shows the process, the operation and what it was on, which is how a profile is written (run under `(deny default)`, read what was refused, decide of each).
 - **A path that isn't there is `ENOENT`**, a refused one `EPERM`: a process told nothing of a path's metadata can still tell whether the path exists.
 
 ### Entering
@@ -137,7 +137,7 @@ A profile is a program in the sandbox's own language (`sandbox(7)`'s, a Scheme: 
 
 ### Testing a profile
 
-`sunaba::macos::probe::run(&profile, arguments)` is a `main` that enters the profile, tries the one thing its arguments say (read, list, write, remove, stat or chmod a path; a TCP or Unix socket; a program or a fork; a signal; another process's information; a Mach service's lookup; a `sysctl`; POSIX shared memory; any of these on a new thread) and prints `ok N` or `error ERRNO`. `probe::attempt_and_exit` is the same for a program that has entered its own way.
+`sunaba::macos::probe::run(&profile, arguments)` is a `main` that enters the profile, tries the one thing its arguments say (read, list, write, remove, stat or chmod a path; a TCP or Unix socket; a program or a fork; a signal; another process's information; a Mach service's lookup; an IOKit user client of a class, opened; a `sysctl`; POSIX shared memory; any of these on a new thread) and prints `ok N` or `error ERRNO`. `probe::attempt_and_exit` is the same for a program that has entered its own way.
 
 The crate's own tests (`tests/it/macos.rs`) run `sunaba_probe`, `(deny default)` with the rules its arguments add:
 
@@ -146,6 +146,7 @@ cargo test
 target/debug/sunaba_probe -- read /private/etc/hosts                                               # error 1
 target/debug/sunaba_probe --rule '(allow file-read* (subpath "/private/etc"))' -- read /private/etc/hosts   # ok 213
 target/debug/sunaba_probe -- lookup com.apple.fonts                                                # error 1100
+target/debug/sunaba_probe -- iokit IOSurfaceRoot                                                   # error -536870174
 ```
 
 

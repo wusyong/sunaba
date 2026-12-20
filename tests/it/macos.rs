@@ -293,6 +293,49 @@ fn a_mach_service_is_looked_up_only_by_a_name_the_profile_allows() {
     assert_eq!(outcome(&profile, &["lookup", missing]), UNKNOWN_SERVICE);
 }
 
+/// IOKit's answers (`IOReturn`): a user client the sandbox doesn't let be
+/// opened (`kIOReturnNotPermitted`), a service that isn't there
+/// (`kIOReturnNotFound`), and a type of user client the service doesn't
+/// have (`kIOReturnUnsupported`).
+const IO_NOT_PERMITTED: Outcome = Outcome::Errno(0xe000_02e2_u32 as i32);
+const IO_NOT_FOUND: Outcome = Outcome::Errno(0xe000_02f0_u32 as i32);
+const IO_UNSUPPORTED: Outcome = Outcome::Errno(0xe000_02c7_u32 as i32);
+
+#[test]
+fn an_iokit_user_client_is_opened_only_of_a_class_the_profile_allows() {
+    // Every Mac has both services, and anyone may open a user client of
+    // either outside a sandbox.
+    let open = ["--profile", "(version 1) (allow default)"];
+    assert_eq!(outcome(&open, &["iokit", "IOSurfaceRoot"]), Outcome::Ok(0));
+    assert_eq!(outcome(&open, &["iokit", "IOPMrootDomain"]), Outcome::Ok(0));
+    assert_eq!(outcome(&[], &["iokit", "IOSurfaceRoot"]), IO_NOT_PERMITTED);
+    let profile = [
+        "--rule",
+        r#"(allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient"))"#,
+    ];
+    assert_eq!(
+        outcome(&profile, &["iokit", "IOSurfaceRoot"]),
+        Outcome::Ok(0)
+    );
+    assert_eq!(
+        outcome(&profile, &["iokit", "IOPMrootDomain"]),
+        IO_NOT_PERMITTED
+    );
+    // The type reaches the service: it has only the one.
+    assert_eq!(
+        outcome(&profile, &["iokit", "IOSurfaceRoot", "0"]),
+        Outcome::Ok(0)
+    );
+    assert_eq!(
+        outcome(&profile, &["iokit", "IOSurfaceRoot", "1"]),
+        IO_UNSUPPORTED
+    );
+    // A class with no service is another answer, in a sandbox or out.
+    let missing = "SunabaNoSuchIOService";
+    assert_eq!(outcome(&[], &["iokit", missing]), IO_NOT_FOUND);
+    assert_eq!(outcome(&open, &["iokit", missing]), IO_NOT_FOUND);
+}
+
 #[test]
 fn a_sysctl_is_read_only_by_a_name_the_profile_allows() {
     assert_eq!(outcome(&[], &["sysctl", "hw.ncpu"]), REFUSED);
