@@ -5,7 +5,10 @@
 //!
 //! [`enter`] is for the start of `main`, while the process is one thread:
 //! both restrictions are the calling thread's and what it makes later, so
-//! a thread already running would stay outside.
+//! a thread already running would stay outside. A
+//! [`Policy::multi_threaded`] one is entered later, with threads running:
+//! its seccomp filters are installed on every thread at once, and it
+//! restricts no files with Landlock.
 
 mod names;
 mod namespaces;
@@ -40,6 +43,8 @@ pub struct Policy {
     failing_when: Vec<(i64, Vec<Arg>, u32)>,
     /// Into a directory that is no more, where the process may.
     chroot: bool,
+    /// Entered with other threads running: seccomp alone, on all of them.
+    multi_threaded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +187,21 @@ impl Policy {
         )
     }
 
+    /// The process may already have other threads when it enters
+    /// (Chromium's `SeccompLevel::MULTI_THREADED`): each seccomp filter is
+    /// installed on every thread at once (`SECCOMP_FILTER_FLAG_TSYNC`), so
+    /// a thread a library started before is held as the calling one is.
+    /// Landlock can't do the same before Linux 7.0, and a chroot is made by
+    /// a thread of its own: such a policy reads no path and doesn't chroot
+    /// ([`enter`] refuses one that does), and what it opens is up to its
+    /// system calls (one that fails `openat` opens nothing). For a process
+    /// that enters once what it needs is open and started (a GPU process
+    /// once its driver is), not first thing.
+    pub fn multi_threaded(&mut self) -> &mut Self {
+        self.multi_threaded = true;
+        self
+    }
+
     /// The paths that can be read.
     pub fn read_only_paths(&self) -> &[PathBuf] {
         &self.read_only
@@ -190,6 +210,12 @@ impl Policy {
     /// Whether the policy chroots, where the process may ([`Policy::chroot`]).
     pub fn chroots(&self) -> bool {
         self.chroot
+    }
+
+    /// Whether the policy is entered with other threads running
+    /// ([`Policy::multi_threaded`]).
+    pub fn is_multi_threaded(&self) -> bool {
+        self.multi_threaded
     }
 
     /// The filters to install, in order. seccomp runs every installed
@@ -285,7 +311,8 @@ impl Policy {
 pub struct Entered {
     /// The kernel's Landlock ABI. The files are restricted from the first;
     /// later ones add what seccomp refuses here as well (TCP, abstract
-    /// sockets, signals to other processes).
+    /// sockets, signals to other processes). 0 for a
+    /// [`Policy::multi_threaded`] one, which doesn't use it.
     pub landlock_abi: i32,
     /// Whether the policy's chroot was made (the process could).
     pub chrooted: bool,
@@ -307,7 +334,8 @@ pub enum Error {
     /// The handler that says which system call was refused.
     Signal(std::io::Error),
     /// The policy doesn't make a filter (too many system calls, an
-    /// argument past the sixth), or chroots and reads a path.
+    /// argument past the sixth), or chroots and reads a path, or is
+    /// [`Policy::multi_threaded`] and reads a path or chroots.
     Policy(String),
     /// The chroot, or giving up the capabilities after it, failed.
     Chroot(std::io::Error),
@@ -338,10 +366,15 @@ impl std::error::Error for Error {}
 
 /// Enters `policy`'s sandbox, for good: the calling thread and every
 /// thread and process it makes from here on. Call it first thing in
-/// `main`: with another thread running it does nothing and says so.
+/// `main`: with another thread running it does nothing and says so,
+/// unless the policy is [`Policy::multi_threaded`], which every thread
+/// enters.
 ///
 /// On an error the process may be partly restricted and is to end.
 pub fn enter(policy: &Policy) -> Result<Entered, Error> {
+    if policy.multi_threaded {
+        return enter_multi_threaded(policy);
+    }
     let threads = threads();
     if threads != 1 {
         return Err(Error::Threads(threads));
@@ -375,6 +408,32 @@ pub fn enter(policy: &Policy) -> Result<Entered, Error> {
     Ok(Entered {
         landlock_abi,
         chrooted,
+    })
+}
+
+/// [`enter`] for a [`Policy::multi_threaded`] one, whatever threads the
+/// process has: each filter on all of them at once. The kernel gives every
+/// thread the calling one's `no_new_privs` with it. Nothing else of
+/// [`enter`]'s: glibc's time zone is read when it is first asked (`tzset`
+/// isn't for a process of many threads), and capabilities are each
+/// thread's own (a process started without any has none).
+fn enter_multi_threaded(policy: &Policy) -> Result<Entered, Error> {
+    if policy.chroot || !policy.read_only.is_empty() {
+        return Err(Error::Policy(
+            "it is entered with threads running, and so can't read paths or chroot: \
+             Landlock and a chroot would hold the calling thread alone"
+                .into(),
+        ));
+    }
+    let filters = policy.filters()?;
+    sigsys::install().map_err(Error::Signal)?;
+    for filter in &filters {
+        seccompiler::apply_filter_all_threads(filter)
+            .map_err(|error| Error::Seccomp(error.to_string()))?;
+    }
+    Ok(Entered {
+        landlock_abi: 0,
+        chrooted: false,
     })
 }
 

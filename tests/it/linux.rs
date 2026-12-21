@@ -460,6 +460,78 @@ fn a_process_with_a_second_thread_doesnt_enter() {
     assert!(stderr.contains("2 threads"), "{stderr}");
 }
 
+/// A multi-threaded policy holds a thread that was running when it was
+/// entered as it holds the calling one: a file its system calls refuse to
+/// open, a system call it doesn't name, and the kernel's own account.
+#[test]
+fn a_multi_threaded_policy_holds_a_thread_that_was_already_running() {
+    let (_, _, outside) = files("multi_threaded");
+    let outside = format!("{outside}/b.txt");
+    let openat = number(libc::SYS_openat);
+    let eacces = libc::EACCES.to_string();
+    let policy = [
+        "--multi-threaded",
+        "--thread-first",
+        "--fail",
+        &openat,
+        &eacces,
+    ];
+    assert_eq!(outcome(&policy, &["earlier", "nothing"]), Outcome::Ok(0));
+    let socket = number(libc::SYS_socket);
+    for thread in [&[][..], &["earlier"][..], &["thread"][..]] {
+        let read = [thread, &["read", &outside]].concat();
+        assert_eq!(outcome(&policy, &read), Outcome::Errno(libc::EACCES));
+        let socket = [thread, &["syscall", &socket, "2", "1", "0"]].concat();
+        let (outcome, stderr) = probe(&policy, &socket);
+        assert_eq!(outcome, SIGSYS);
+        assert!(stderr.contains("(socket)"), "{stderr}");
+    }
+    // Reading `/proc` takes an `openat`, which this one allows.
+    let policy = ["--multi-threaded", "--thread-first"];
+    // The earlier attempt is made on the thread that was running: its name
+    // and a newline.
+    let comm = ["earlier", "read", "/proc/thread-self/comm"];
+    let named = sunaba::linux::probe::EARLIER_THREAD.len() + 1;
+    assert_eq!(outcome(&policy, &comm), Outcome::Ok(named as u64));
+    for thread in [&[][..], &["earlier"][..], &["thread"][..]] {
+        let field = |name: &str| {
+            let attempt = [thread, &["field", "/proc/thread-self/status", name]].concat();
+            outcome(&policy, &attempt)
+        };
+        assert_eq!(field("Seccomp"), Outcome::Ok(2));
+        assert_eq!(field("NoNewPrivs"), Outcome::Ok(1));
+        assert_eq!(field("Seccomp_filters"), Outcome::Ok(2));
+    }
+}
+
+/// What a multi-threaded policy opens is up to its system calls: with
+/// `openat` allowed, a file no path of a policy names is read (Landlock,
+/// which would decide, isn't used).
+#[test]
+fn a_multi_threaded_policy_closes_files_by_its_system_calls_alone() {
+    let (_, _, outside) = files("multi_threaded_files");
+    assert_eq!(
+        outcome(
+            &["--multi-threaded"],
+            &["read", &format!("{outside}/b.txt")]
+        ),
+        Outcome::Ok(8)
+    );
+}
+
+#[test]
+fn a_multi_threaded_policy_reads_no_path_and_doesnt_chroot() {
+    let (_, inside, _) = files("multi_threaded_paths");
+    for policy in [
+        &["--multi-threaded", "--read-only", &inside][..],
+        &["--multi-threaded", "--chroot"][..],
+    ] {
+        let (outcome, stderr) = probe(policy, &["nothing"]);
+        assert_eq!(outcome, Outcome::Exit(2), "{policy:?}");
+        assert!(stderr.contains("threads running"), "{stderr}");
+    }
+}
+
 /// [`probe`], started in user and network namespaces of its own with
 /// `CAP_SYS_CHROOT` kept through the exec (by util-linux's `unshare` and
 /// `setpriv`), as `Namespaces::keeping_chroot` starts a child. `None`

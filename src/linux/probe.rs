@@ -13,6 +13,7 @@
 //! field PATH NAME                 (the number after `NAME:` in the file)
 //! syscall NUMBER [ARGUMENT...]
 //! thread ATTEMPT...               (the attempt, on a new thread)
+//! earlier ATTEMPT...              (on the thread `start_earlier_thread` made)
 //! abort
 //! ```
 //!
@@ -22,8 +23,50 @@
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
 
 use super::{Policy, enter};
+
+/// Where an `earlier` attempt is sent to the thread
+/// [`start_earlier_thread`] made, and where its outcome comes back.
+type Earlier = (Sender<Vec<String>>, Receiver<std::io::Result<usize>>);
+
+static EARLIER: OnceLock<Mutex<Earlier>> = OnceLock::new();
+
+/// The name [`start_earlier_thread`]'s thread has (its
+/// `/proc/thread-self/comm`), for a test to see that an `earlier` attempt
+/// is made on it.
+pub const EARLIER_THREAD: &str = "sunaba-earlier";
+
+/// Starts a thread that waits for an `earlier ATTEMPT...` and makes it:
+/// one that was running before the sandbox was entered, as a library's
+/// is when a [`Policy::multi_threaded`] one is. Returns once the thread
+/// runs (has its name), so call it before entering; a second call is an
+/// error.
+pub fn start_earlier_thread() -> std::io::Result<()> {
+    let (attempts, to_make) = std::sync::mpsc::channel::<Vec<String>>();
+    let (outcomes, made) = std::sync::mpsc::channel();
+    let (running, started) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(EARLIER_THREAD.into())
+        .spawn(move || {
+            if running.send(()).is_err() {
+                return;
+            }
+            for arguments in to_make {
+                if outcomes.send(attempt(&arguments)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    started
+        .recv()
+        .map_err(|_| std::io::Error::other("the earlier thread ended as it started"))?;
+    EARLIER
+        .set(Mutex::new((attempts, made)))
+        .map_err(|_| std::io::Error::other("the earlier thread is already running"))
+}
 
 /// The system calls this module's own code makes, for a policy that is
 /// only being tested to start from: what a Rust program's start and end
@@ -153,6 +196,14 @@ fn attempt(arguments: &[String]) -> std::io::Result<usize> {
                 .spawn(move || attempt(&rest))?
                 .join()
                 .unwrap_or_else(|_| Err(invalid()))
+        }
+        // The rest, on the thread made before entering.
+        ["earlier", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|word| (*word).to_owned()).collect();
+            let earlier = EARLIER.get().ok_or_else(invalid)?;
+            let earlier = earlier.lock().map_err(|_| invalid())?;
+            earlier.0.send(rest).map_err(|_| invalid())?;
+            earlier.1.recv().map_err(|_| invalid())?
         }
         ["syscall", number, rest @ ..] => system_call(number, rest),
         // Ends the process as a program that gives up does.

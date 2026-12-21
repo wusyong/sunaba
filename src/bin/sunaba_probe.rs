@@ -5,11 +5,12 @@
 //! sunaba_probe [--read-only PATH]... [--allow NUMBER]... [--fail NUMBER ERRNO]...
 //!              [--allow-int NUMBER INDEX VALUE]... [--allow-long NUMBER INDEX VALUE]...
 //!              [--fail-masked NUMBER ERRNO INDEX MASK VALUE]... [--chroot] [--thread-first]
-//!              -- ATTEMPT...
+//!              [--multi-threaded] -- ATTEMPT...
 //! ```
 //!
 //! `--thread-first` has a second thread running when the sandbox is
-//! entered, which is refused.
+//! entered, which is refused unless the policy is `--multi-threaded`; an
+//! `earlier` attempt is made on it.
 //!
 //! On macOS the profile is `(deny default)` and the rules the arguments
 //! add, in order:
@@ -105,12 +106,13 @@ fn main() {
                 policy.chroot();
             }
             "--thread-first" => {
-                // Parked for good: the process ends under it.
-                std::thread::spawn(|| {
-                    loop {
-                        std::thread::park();
-                    }
-                });
+                if let Err(error) = probe::start_earlier_thread() {
+                    eprintln!("sunaba_probe: no second thread: {error}");
+                    std::process::exit(2);
+                }
+            }
+            "--multi-threaded" => {
+                policy.multi_threaded();
             }
             other => {
                 eprintln!("sunaba_probe: no such option: {other}");
