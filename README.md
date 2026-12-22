@@ -190,13 +190,33 @@ The started process's output and errors are the starter's where those are a file
 - has **no compatibility shim**: the system's choice for the executable (`pShimData`, in its PEB) is written 0 before it runs, so the loader maps neither `apphelp.dll` nor a shim's DLL (Chromium's zero app shim; not where the executable runs emulated, x64 on ARM64);
 - has, from its first instruction, Chromium's **mitigations** for a renderer: no calls into win32k, no file system control codes, no extension points, only DLLs Microsoft signed (and module tampering protection: a clean copy of the executable if its imports were changed before it started), only the system's fonts in the kernel, no DLL from another machine or from where a low-integrity process could write, no child processes, branch prediction kept to itself, no transaction manager, and DEP, SEHOP, heap termination and bottom-up ASLR.
 
-Two things a program may need of it: `allow_win32k` for one that loads `user32.dll` or `gdi32.dll` as it starts (it doesn't start otherwise; link them to be loaded on first use instead, `/DELAYLOAD`), which is then left on its starter's desktop, and `allow_third_party_modules` for a machine where other software puts its DLL into every process.
+Things a program may need of it: `allow_win32k` for one that loads `user32.dll` or `gdi32.dll` as it starts (it doesn't start otherwise; link them to be loaded on first use instead, `/DELAYLOAD`), which is then left on its starter's desktop; `allow_third_party_modules` for a machine where other software puts its DLL into every process; and `hand_over_initial_token` for one that does on another thread what needs the token its first thread starts with ([Lowering from another thread](#lowering-from-another-thread)).
 
 ### Lowering
 
 `lower()`, first thing in the started process's `main`, on its first thread: its integrity level goes from low to untrusted, DLLs are looked for in the system's directories and its own, the system makes one random number (the first time loads what makes them), the handles that opened to the kernel's security device (`\Device\KsecDD`) are closed (Chromium's handle closer), a handle that isn't one then ends the process, and the first thread gives back the token it started with. A closed handle's slot holds a copy of an event's handle, kept for the process's life, so that code that kept the number reaches an event and not a handle made later. None of it can be undone. On an error the process is to end.
 
 From then on the process loads no DLL. A program linked to load some DLLs on first use (`/DELAYLOAD`) that calls into one ends with the delay-load helper's exception (`0xC06D007E`); the crate defines the helper's failure hook (`__pfnDliFailureHook2`, MSVC's), which first says on the process's errors which DLL and function it was. A program has one such hook: the crate's is its `delay-load-hook` feature, on by default, and a program that defines a hook of its own turns it off (`default-features = false`), or it doesn't link. Whatever the process needs of a DLL is to be loaded before `lower`.
+
+### Lowering from another thread
+
+A program that loads something before it can be lowered, on a thread that isn't its first (a GPU's driver, on the thread that draws), is started under a policy with `hand_over_initial_token()`. It gives that thread the token its first one starts with, and that thread lowers the process:
+
+```rust
+use sunaba::windows::InitialToken;
+
+// First thing in `main`: from here on this thread opens nothing.
+let token = InitialToken::take()?.expect("the policy hands it over");
+std::thread::spawn(move || {
+    let here = token.give_to_this_thread()?;
+    load_the_driver();
+    here.lower()?;
+    draw();
+    Ok::<_, sunaba::windows::Error>(())
+});
+```
+
+One thread has it at a time, and none once the process is lowered: `take` takes it from the first thread (and is an error on any other), its handle is closed as it is given, and `lower()` from a thread that doesn't have it is an error. Threads the driver starts have only the process's primary token, as every other thread. A process that was handed it and doesn't want it calls `lower()` as usual. It is told of it by a variable of its environment, `SUNABA_INITIAL_TOKEN`, which stays there and means nothing after.
 
 ### Looking from outside
 

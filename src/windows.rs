@@ -48,7 +48,8 @@ use windows_sys::Win32::Security::{
     TOKEN_APPCONTAINER_INFORMATION, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE,
     TOKEN_GROUPS, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     TokenAppContainerSid, TokenDefaultDacl, TokenGroups, TokenImpersonation, TokenIntegrityLevel,
-    TokenIsAppContainer, TokenRestrictedSids, TokenUser, WinNullSid, WinUntrustedLabelSid,
+    TokenIsAppContainer, TokenRestrictedSids, TokenType, TokenUser, WinNullSid,
+    WinUntrustedLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
@@ -106,6 +107,9 @@ pub const LOW: u32 = 0x1000;
 /// `SetDefaultDllDirectories`: the application's directory, System32 and
 /// what `AddDllDirectory` named, and not the current directory.
 const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+/// `GetCurrentThreadToken()`, -5: a pseudo-handle to the token the thread
+/// impersonates, an error where it impersonates none.
+const THREAD_TOKEN: RawHandle = std::ptr::without_provenance_mut(usize::MAX - 4);
 /// `GetCurrentThreadEffectiveToken()`, -6: a pseudo-handle to the token
 /// the thread impersonates, or else its process's, which may be asked
 /// about with no access checked.
@@ -270,6 +274,7 @@ pub struct Policy {
     win32k: bool,
     third_party_modules: bool,
     memory_limit: Option<usize>,
+    initial_token: bool,
 }
 
 impl Policy {
@@ -281,6 +286,7 @@ impl Policy {
             win32k: false,
             third_party_modules: false,
             memory_limit: None,
+            initial_token: false,
         }
     }
 
@@ -298,6 +304,16 @@ impl Policy {
     /// the system gives only with that signature check, is left off too.
     pub fn allow_third_party_modules(&mut self) -> &mut Self {
         self.third_party_modules = true;
+        self
+    }
+
+    /// The process may give the token its first thread starts with to
+    /// another of its threads ([`InitialToken`]): for a program that does
+    /// what needs it on another thread (a GPU's driver loaded on the thread
+    /// that draws). One thread has it at a time, until that one lowers the
+    /// process. Without this it is the first thread's alone.
+    pub fn hand_over_initial_token(&mut self) -> &mut Self {
+        self.initial_token = true;
         self
     }
 
@@ -448,8 +464,29 @@ impl Command {
             return Err(Error::other("the command line", "a NUL in it"));
         }
         line.push(0);
+        let tokens = match policy {
+            Some(policy) => Some(Tokens::new(&policy.app_container)?),
+            None => None,
+        };
+        // The initial token's handle, for the process to give another of
+        // its threads: a copy to be inherited, whose value it is told in
+        // its environment. What this process was itself told there is
+        // nothing to it.
+        let handed = match (&tokens, policy) {
+            (Some(tokens), Some(policy)) if policy.initial_token => Some(
+                inheritable(tokens.initial.as_raw_handle())
+                    .ok_or_else(|| Error::last("DuplicateHandle"))?,
+            ),
+            _ => None,
+        };
+        let mut environment = self.environment.clone();
+        environment.remove(OsStr::new(INITIAL_TOKEN));
+        if let Some(handed) = &handed {
+            let value = handed.as_raw_handle().expose_provenance().to_string();
+            environment.insert(INITIAL_TOKEN.into(), (INITIAL_TOKEN.into(), value.into()));
+        }
         let mut block = Vec::new();
-        for (name, value) in self.environment.values() {
+        for (name, value) in environment.values() {
             let entry: Vec<u16> = name
                 .encode_wide()
                 .chain([u16::from(b'=')])
@@ -471,6 +508,7 @@ impl Command {
         // Its output and errors: copies that are inheritable, whatever
         // the originals are, closed here once it has them.
         let mut handles: Vec<HANDLE> = self.inherited.clone();
+        handles.extend(handed.iter().map(|handed| handed.as_raw_handle()));
         let mut standard = [null_mut(); 2];
         let mut copies = Vec::new();
         let theirs = [
@@ -485,10 +523,6 @@ impl Command {
             }
         }
 
-        let tokens = match policy {
-            Some(policy) => Some(Tokens::new(&policy.app_container)?),
-            None => None,
-        };
         // A process that may call into win32k is left on this process's
         // desktop: the other one grants it nothing to connect with.
         let mut desktop = match policy {
@@ -598,7 +632,7 @@ impl Command {
         if let Some(tokens) = &tokens {
             start(&process, &thread, &tokens.initial)?;
         }
-        drop((thread, copies));
+        drop((thread, copies, handed));
         Ok(Child {
             process,
             id: made.dwProcessId,
@@ -676,6 +710,11 @@ fn inheritable_copy(handle: RawHandle) -> Option<OwnedHandle> {
     if kind != FILE_TYPE_DISK && kind != FILE_TYPE_PIPE {
         return None;
     }
+    inheritable(handle)
+}
+
+/// An inheritable copy of `handle`, with its access.
+fn inheritable(handle: RawHandle) -> Option<OwnedHandle> {
     let mut copy = null_mut();
     // SAFETY: both processes are this one, whose pseudo-handle is always
     // open; `copy` is written. A handle that has been closed since is an
@@ -1739,6 +1778,131 @@ unsafe extern "system" fn delay_load_failed(
     null_mut()
 }
 
+/// What tells a process its initial token's handle is one of those it
+/// inherited ([`Policy::hand_over_initial_token`]): a variable of its
+/// environment, the handle's value.
+const INITIAL_TOKEN: &str = "SUNABA_INITIAL_TOKEN";
+
+/// The handle [`INITIAL_TOKEN`] told of has been taken, or closed.
+static INITIAL_TOKEN_TAKEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// The initial token is on its way to another thread, or that thread's.
+static INITIAL_TOKEN_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The initial token's handle, the first time it is asked for: `None` in
+/// a process that wasn't handed one, and after.
+fn handed_initial_token() -> Option<OwnedHandle> {
+    if INITIAL_TOKEN_TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let value: usize = std::env::var(INITIAL_TOKEN).ok()?.parse().ok()?;
+    // The process's starter put the handle there for it, and the value is
+    // read once: nothing else has it, or closes it.
+    Some(owned(std::ptr::with_exposed_provenance_mut(value)))
+}
+
+/// That the initial token isn't the first thread's, nor given back yet
+/// ([`INITIAL_TOKEN_OUT`]), for as long as this lives.
+#[derive(Debug)]
+struct Out(());
+
+impl Out {
+    fn new() -> Self {
+        INITIAL_TOKEN_OUT.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        INITIAL_TOKEN_OUT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The token the process's first thread started with, taken from it for
+/// another thread to have ([`Policy::hand_over_initial_token`]): what the
+/// process still has to do before it lowers itself is that thread's to
+/// do. Every other thread, the first too, has the process's primary token
+/// meanwhile, and opens no file and loads no DLL.
+///
+/// Dropped, no thread gets it any more, and [`lower`] lowers the process.
+#[derive(Debug)]
+pub struct InitialToken {
+    token: OwnedHandle,
+    out: Out,
+}
+
+impl InitialToken {
+    /// Takes it from this thread, the process's first, first thing in
+    /// `main`. `None` where the process wasn't handed it: this thread
+    /// keeps what it has, and is to [`lower`] the process itself.
+    ///
+    /// On an error the process is not to go on.
+    pub fn take() -> Result<Option<Self>, Error> {
+        let Some(token) = handed_initial_token() else {
+            return Ok(None);
+        };
+        // Any other thread impersonates none: the first would keep its own.
+        information(this_threads_token(), TokenType).map_err(|source| Error {
+            what: "the first thread's token, on this one",
+            source,
+        })?;
+        // SAFETY: takes no argument.
+        let reverted = unsafe { RevertToSelf() };
+        check("RevertToSelf", reverted != 0)?;
+        Ok(Some(Self {
+            token,
+            out: Out::new(),
+        }))
+    }
+
+    /// This thread has it from now on, until it lowers the process. Its
+    /// handle is closed: no other thread gets it after.
+    pub fn give_to_this_thread(self) -> Result<InitialTokenHere, Error> {
+        let Self { token, out } = self;
+        // SAFETY: no thread named is this one; the token is an
+        // impersonation token, open with the right to impersonate (the
+        // starter's copy has the access it was made with).
+        let set = unsafe { SetThreadToken(null(), token.as_raw_handle()) };
+        check("SetThreadToken", set != 0)?;
+        Ok(InitialTokenHere {
+            _out: out,
+            _of_this_thread: std::marker::PhantomData,
+        })
+    }
+}
+
+/// The initial token is this thread's
+/// ([`InitialToken::give_to_this_thread`]), which lowers the process once
+/// it has done what needs it. Not `Send`: it is of the thread. Dropped
+/// before that, the thread gives the token back all the same, and the
+/// process isn't lowered.
+#[derive(Debug)]
+pub struct InitialTokenHere {
+    /// Dropped after this thread has given the token back (`drop`).
+    _out: Out,
+    _of_this_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl InitialTokenHere {
+    /// [`lower`], by this thread: after it no thread has more than the
+    /// process's primary token.
+    pub fn lower(self) -> Result<(), Error> {
+        lower_process()
+    }
+}
+
+impl Drop for InitialTokenHere {
+    fn drop(&mut self) {
+        // SAFETY: takes no argument; on a thread that has given its token
+        // back already it does nothing.
+        if unsafe { RevertToSelf() } == 0 {
+            // The thread can't be left with it.
+            std::process::abort();
+        }
+    }
+}
+
 /// A process started under a [`Policy`] gives up what it could only be
 /// started with, for good: first thing in `main`, on its first thread.
 /// Its integrity level goes from low to untrusted (it can no longer
@@ -1756,8 +1920,25 @@ unsafe extern "system" fn delay_load_failed(
 /// integrity level, and the rest is the same, but it has no token to
 /// give back.
 ///
+/// One whose first thread gave its token to another ([`InitialToken`])
+/// is lowered by that thread ([`InitialTokenHere::lower`]): here it is an
+/// error. One that was handed the token and left it is lowered as any
+/// other, the token's handle closed.
+///
 /// On an error the process is not to go on.
 pub fn lower() -> Result<(), Error> {
+    if INITIAL_TOKEN_OUT.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Error::other(
+            "the initial token",
+            "another thread's, which is to lower the process",
+        ));
+    }
+    drop(handed_initial_token());
+    lower_process()
+}
+
+/// [`lower`], by the thread that has the initial token.
+fn lower_process() -> Result<(), Error> {
     let token = process_token(TOKEN_ADJUST_DEFAULT)?;
     let mut sid = well_known(WinUntrustedLabelSid)?;
     let label = TOKEN_MANDATORY_LABEL {
@@ -1840,6 +2021,13 @@ pub fn this_process() -> BorrowedHandle<'static> {
     // SAFETY: the pseudo-handle is a constant that is always open and
     // never closed.
     unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) }
+}
+
+/// The token this thread impersonates, to be asked about.
+fn this_threads_token() -> BorrowedHandle<'static> {
+    // SAFETY: the pseudo-handle is a constant that may always be asked
+    // about and is never closed.
+    unsafe { BorrowedHandle::borrow_raw(THREAD_TOKEN) }
 }
 
 /// `class` of `process`'s token, in memory aligned for its structure.

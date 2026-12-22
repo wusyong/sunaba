@@ -32,7 +32,7 @@
 //! ```text
 //! sunaba_probe [--no-policy] [--allow-win32k] [--allow-third-party-modules]
 //!              [--memory-limit MEGABYTES] [--no-lower] [--env NAME VALUE]...
-//!              [--env-remove NAME]... [--abandon] -- ATTEMPT...
+//!              [--env-remove NAME]... [--abandon] [--hand-over WHERE] -- ATTEMPT...
 //! ```
 //!
 //! `--no-policy` starts it with no sandbox, which still inherits only
@@ -40,6 +40,15 @@
 //! started; `--abandon` lets go of the started process and prints whether
 //! it runs on (`ok 1`); `--memory-limit` limits the memory it commits,
 //! and once it has ended says on stderr whether it asked for more.
+//! `--hand-over` hands the started process its initial token, which it
+//! gives another thread; WHERE is when and on which thread the attempt is
+//! made: `there` (on that thread), `first` (on the first, meanwhile),
+//! `lowered` (on that thread, once it has lowered the process),
+//! `first-lowered` (on the first, after that), `dropped` (on that thread,
+//! which let go of it), or what else is done with it: `left` (lowered as if
+//! it hadn't been handed it), `elsewhere` (lowered by the first thread, with
+//! the token another's), `not-first` (taken by a thread that isn't the
+//! first).
 //! `{named}` and `{unnamed}` in the attempt are the values of
 //! two handles the started process could inherit, of which it is given
 //! the first.
@@ -199,6 +208,11 @@ fn main() {
     // unless told not to, and makes the attempt.
     if arguments.peek().map(String::as_str) == Some("--inside") {
         arguments.next();
+        if arguments.peek().map(String::as_str) == Some("--hand-over") {
+            arguments.next();
+            let place = arguments.next().unwrap_or_default();
+            handed_over(&place, arguments.collect());
+        }
         if arguments.peek().map(String::as_str) == Some("--no-lower") {
             arguments.next();
         } else if let Err(error) = lower() {
@@ -227,6 +241,14 @@ fn main() {
         match argument.as_str() {
             "--" => break,
             "--no-policy" => policy = None,
+            "--hand-over" => {
+                if let Some(policy) = &mut policy {
+                    policy.hand_over_initial_token();
+                }
+                command
+                    .arg("--hand-over")
+                    .arg(arguments.next().unwrap_or_default());
+            }
             "--no-lower" => {
                 command.arg("--no-lower");
             }
@@ -304,6 +326,76 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// The started process, handed its initial token: the attempt, made as
+/// `--hand-over`'s `place` says.
+#[cfg(windows)]
+fn handed_over(place: &str, attempt: Vec<String>) -> ! {
+    use sunaba::windows::{Error, InitialToken, lower, probe};
+
+    fn sure<T>(result: Result<T, Error>) -> T {
+        result.unwrap_or_else(|error| {
+            eprintln!("sunaba: {error}");
+            std::process::exit(4);
+        })
+    }
+
+    match place {
+        "left" => {
+            sure(lower());
+            probe::attempt_and_exit(attempt);
+        }
+        "not-first" => {
+            let taken = std::thread::spawn(|| InitialToken::take().map(|token| token.is_some()));
+            let taken = taken.join().unwrap_or_else(|_| std::process::exit(3));
+            println!("ok {}", u8::from(sure(taken)));
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+    let Some(token) = sure(InitialToken::take()) else {
+        eprintln!("sunaba_probe: no initial token was handed over");
+        std::process::exit(3);
+    };
+    // What the other thread did, for the first to go on.
+    let (told, done) = std::sync::mpsc::channel();
+    let (there, attempt_there) = (place.to_owned(), attempt.clone());
+    std::thread::spawn(move || {
+        let here = sure(token.give_to_this_thread());
+        match there.as_str() {
+            "there" => probe::attempt_and_exit(attempt_there),
+            "lowered" => {
+                sure(here.lower());
+                probe::attempt_and_exit(attempt_there);
+            }
+            "dropped" => {
+                drop(here);
+                probe::attempt_and_exit(attempt_there);
+            }
+            "first-lowered" => {
+                sure(here.lower());
+                let _ = told.send(());
+            }
+            "first" | "elsewhere" => {
+                let _ = told.send(());
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => std::process::exit(2),
+        }
+    });
+    if done.recv().is_err() {
+        // The attempt is the other thread's, which ends the process.
+        loop {
+            std::thread::park();
+        }
+    }
+    if place == "elsewhere" {
+        sure(lower());
+    }
+    probe::attempt_and_exit(attempt);
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

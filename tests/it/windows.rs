@@ -219,6 +219,121 @@ fn what_its_threads_make_isnt_for_the_logon_session() {
     assert_eq!(inside(&["logon"]), Outcome::Ok(0));
 }
 
+/// Handed its initial token, a process gives it to another of its threads,
+/// which has it alone, until it lowers the process.
+#[test]
+fn a_process_gives_its_initial_token_to_another_thread() {
+    let system = system32("kernel32.dll");
+    let read = &["read", system.as_str()];
+    let handed = |place: &str, attempt: &[&str]| outcome(&["--hand-over", place], attempt);
+
+    // As the first thread reads before the process lowers itself.
+    assert!(matches!(outcome(&["--no-lower"], read), Outcome::Ok(bytes) if bytes > 0));
+    assert!(matches!(handed("there", read), Outcome::Ok(bytes) if bytes > 0));
+    assert_eq!(handed("there", &["container"]), Outcome::Ok(1));
+    // The first has it no more, nor does any other.
+    assert_eq!(handed("first", read), DENIED);
+    assert_eq!(handed("first", &["container"]), DENIED);
+    assert_eq!(handed("there", &["thread", "read", &system]), DENIED);
+    // Lowered by the thread that has it, no thread has it: it is as any
+    // process that lowered itself.
+    for place in ["lowered", "first-lowered"] {
+        assert_eq!(handed(place, read), DENIED, "{place}");
+        assert_eq!(handed(place, &["container"]), DENIED, "{place}");
+        assert_eq!(handed(place, &["connect", "127.0.0.1:9"]), NO_WINSOCK);
+        assert_eq!(mitigation(&["--hand-over", place], "3") & 0b11, 0b11);
+    }
+    // Let go of before that, the thread hasn't it either.
+    assert_eq!(handed("dropped", read), DENIED);
+}
+
+/// What a process does with its initial token but give it: leaves it,
+/// lowering itself as any other does; or what would leave a thread with
+/// it, which is an error.
+#[test]
+fn an_initial_token_isnt_left_with_a_thread() {
+    let system = system32("kernel32.dll");
+    let failed = |place: &str| {
+        let (outcome, stderr) = probe(&["--hand-over", place], &["nothing"]);
+        assert_eq!(outcome, Outcome::Exit(4), "{place}: {stderr}");
+        stderr
+    };
+    assert_eq!(
+        outcome(&["--hand-over", "left"], &["read", &system]),
+        DENIED
+    );
+    // Lowered by another thread than the one that has it.
+    let stderr = failed("elsewhere");
+    assert!(stderr.contains("another thread's"), "{stderr}");
+    // Taken by another than the first, which would keep it.
+    let stderr = failed("not-first");
+    assert!(stderr.contains("the first thread's token"), "{stderr}");
+    // Not handed over, there is none to take.
+    let mut command = sunaba::windows::Command::new(env!("CARGO_BIN_EXE_sunaba_probe"));
+    command.arg("--inside").arg("--hand-over").arg("there");
+    let policy = sunaba::windows::Policy::new(format!("sunaba.test.{}.kept", std::process::id()));
+    // What its starter was itself told isn't passed on.
+    command.env("SUNABA_INITIAL_TOKEN", "4");
+    let mut child = command.spawn(Some(&policy)).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+}
+
+/// How many handles to a token a process handed its initial token has, as
+/// its starter sees them: `inside` is what it does with it before the
+/// attempt, and `integrity` how low it is by then.
+fn tokens(name: &str, inside: &[&str], integrity: u32) -> usize {
+    let mut command = sunaba::windows::Command::new(env!("CARGO_BIN_EXE_sunaba_probe"));
+    command.arg("--inside");
+    for argument in inside {
+        command.arg(argument);
+    }
+    command.arg("sleep").arg("20");
+    let mut policy =
+        sunaba::windows::Policy::new(format!("sunaba.test.{}.{name}", std::process::id()));
+    policy.hand_over_initial_token();
+    let mut child = command.spawn(Some(&policy)).unwrap();
+    let process = sunaba::windows::open(child.id()).unwrap();
+    let count = || {
+        let handles = sunaba::windows::handles(child.id()).expect("its handles");
+        let tokens = handles
+            .iter()
+            .filter(|handle| handle.kind.as_deref() == Some("Token".as_ref()));
+        tokens.count()
+    };
+    // As low as it is to be, and then time for the little `lower` does
+    // after that.
+    let there = (0..500).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        sunaba::windows::integrity(process.as_handle()).unwrap() == integrity
+    });
+    assert!(there, "{name}");
+    let mut tokens: usize = count();
+    for _ in 0..50 {
+        if tokens == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        tokens = count();
+    }
+    child.kill().unwrap();
+    tokens
+}
+
+/// The process has no handle to its initial token once it is lowered,
+/// whether it gave it to a thread or left it; it has one till then.
+#[test]
+fn a_lowered_process_has_no_handle_to_its_initial_token() {
+    assert_eq!(tokens("handed.kept", &["--no-lower"], LOW), 1);
+    assert_eq!(
+        tokens("handed.lowered", &["--hand-over", "lowered"], UNTRUSTED),
+        0
+    );
+    assert_eq!(
+        tokens("handed.left", &["--hand-over", "left"], UNTRUSTED),
+        0
+    );
+}
+
 /// What one process under a policy makes (its process, whose security
 /// comes from its token's default DACL) another can't open, by its
 /// lockdown token or by the one it starts with, which isn't the first
